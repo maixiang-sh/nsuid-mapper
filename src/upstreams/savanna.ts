@@ -17,7 +17,7 @@ import { mergeHeaders } from '../headers.ts';
 import { parseRetryAfter } from '../retry.ts';
 import { requestWithRetry } from '../request.ts';
 import type { RequestOptions } from '../types.ts';
-import { isCatalogId } from '../ids.ts';
+import { isAcceptedNsuid, isCatalogId } from '../ids.ts';
 
 export const SAVANNA_ENDPOINT = 'https://wb.lp1.savanna.srv.nintendo.net/graphql';
 
@@ -167,21 +167,50 @@ export async function fetchAppIds(
   options?: RequestOptions & { endpoint?: string },
 ): Promise<Map<string, string | null>> {
   const out = new Map<string, string | null>();
-  if (nsuids.length === 0) return out;
+  // An id Savanna refuses cannot be a product, and would fail its whole batch.
+  const asked = [...new Set(nsuids.filter(isAcceptedNsuid))];
 
-  const data = await execute<{ item?: { itemsV2?: Array<RawNode | null> } }>(
-    Q_APP_IDS,
-    { shopId: SHOP_ID, country, language, nsUids: nsuids.map(Number) },
-    options,
-  );
-
-  for (const node of data.item?.itemsV2 ?? []) {
-    if (!node?.nsUid) continue;
-    const appId = node.applications?.[0]?.id ?? node.romRights?.[0]?.titleId;
-    out.set(String(node.nsUid), appId?.trim() || null);
+  for (let i = 0; i < asked.length; i += APP_ID_BATCH_SIZE) {
+    const batch = asked.slice(i, i + APP_ID_BATCH_SIZE);
+    const data = await execute<{ item?: { itemsV2?: Array<RawNode | null> } }>(
+      Q_APP_IDS,
+      { shopId: SHOP_ID, country, language, nsUids: batch.map(Number) },
+      options,
+    );
+    for (const node of itemsV2(data, options)) {
+      if (!node?.nsUid) continue;
+      const appId = node.applications?.[0]?.id ?? node.romRights?.[0]?.titleId;
+      out.set(String(node.nsUid), appId?.trim() || null);
+    }
   }
   for (const nsuid of nsuids) if (!out.has(nsuid)) out.set(nsuid, null);
   return out;
+}
+
+/**
+ * Ids per `itemsV2` request in {@link fetchAppIds}. Savanna rejects a whole
+ * request past 576 ids with QUERY_COST_LIMIT_EXCEEDED (YATA 1806, checked
+ * 2026-12-15 in eight stores); this leaves room in case it tightens.
+ */
+export const APP_ID_BATCH_SIZE = 500;
+
+/**
+ * The `itemsV2` list of a response. `null` is upstream's own empty answer; an
+ * absent field is a malformed response, not "none of these exist", which
+ * would otherwise be reported (and cached) as not found.
+ */
+function itemsV2(
+  data: { item?: { itemsV2?: Array<RawNode | null> | null } },
+  options?: { endpoint?: string },
+): Array<RawNode | null> {
+  const list = data.item?.itemsV2;
+  if (list === undefined) {
+    throw new NsuidMapError('Savanna response is missing item.itemsV2', {
+      url: options?.endpoint ?? SAVANNA_ENDPOINT,
+      kind: 'response',
+    });
+  }
+  return list ?? [];
 }
 
 /** Identity kinds, including products without a supported cross-region mapping. */
@@ -389,7 +418,7 @@ export async function fetchIdentities(
     options,
   );
 
-  for (const node of data.item?.itemsV2 ?? []) {
+  for (const node of itemsV2(data, options)) {
     if (!node?.nsUid) continue;
     const identity = toIdentity(node);
     out.set(identity.nsuid, identity);
@@ -455,9 +484,7 @@ export async function fetchTitleCandidates(
     options,
   );
   const out = new Map<string, Identity>();
-  const node = (data.item?.itemsV2 ?? []).find(
-    (n) => n?.nsUid != null && String(n.nsUid) === nsuid,
-  );
+  const node = itemsV2(data, options).find((n) => n?.nsUid != null && String(n.nsUid) === nsuid);
   if (!node) {
     out.set(nsuid, {
       nsuid,
@@ -757,14 +784,26 @@ async function readGraphqlResponse<T>(res: Response, endpoint: string): Promise<
   const errors = json.errors as Array<Record<string, unknown>> | undefined;
   if (errors?.length) {
     const first = errors[0]!;
-    const title = isRecord(first.extensions) ? first.extensions.title : undefined;
-    // Savanna names nothing useful in an error — the title is the only signal,
-    // and INVALID_PARAM covers every malformed field equally.
-    throw new NsuidMapError(`Savanna GraphQL error: ${title ?? first.message ?? 'unknown'}`, {
-      status: res.status,
-      url: endpoint,
-      kind: 'graphql',
-    });
+    const ext = isRecord(first.extensions) ? first.extensions : {};
+    const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+    // `message` is always "error"; the identity is in extensions and path.
+    const graphql = {
+      title: text(ext.title),
+      module: text(ext.module),
+      errorCode: text(ext.errorCode) ?? text(ext.code),
+      path: Array.isArray(first.path)
+        ? first.path.filter(
+            (p): p is string | number => typeof p === 'string' || typeof p === 'number',
+          )
+        : undefined,
+    };
+    const code = [graphql.module, graphql.errorCode].filter(Boolean).join(' ');
+    const where = graphql.path?.length ? ` at ${graphql.path.join('.')}` : '';
+    throw new NsuidMapError(
+      `Savanna GraphQL error: ${graphql.title ?? text(first.message) ?? 'unknown'}` +
+        `${code ? ` (${code}${where})` : where}`,
+      { status: res.status, url: endpoint, kind: 'graphql', graphql },
+    );
   }
   if (!res.ok) {
     throw new NsuidMapError(`Savanna HTTP ${res.status}`, {
@@ -796,7 +835,7 @@ export interface RelatedItems {
   scanned: number;
   /** True when the candidate scan stopped before reading the declared total. */
   truncated: boolean;
-  incompleteReason?: 'paging cap' | 'empty page before declared total';
+  incompleteReason?: 'paging cap' | 'empty page before declared total' | 'page without total';
 }
 
 /** Upstream rejects a `limit` above this. */
@@ -904,7 +943,18 @@ export async function fetchRelatedItems(
     offset += items.length;
     pages++;
 
-    const total = page?.offsetInfo?.total ?? scanned;
+    const total = page?.offsetInfo?.total;
+    if (typeof total !== 'number') {
+      // No total and no rows on the first page is a parent without candidates
+      // here. Otherwise the page cannot say whether more follow (a later page
+      // is only read because an earlier total promised more): treating it as
+      // the last would let a partial scan claim a unique match.
+      if (items.length || pages > 1) {
+        truncated = true;
+        incompleteReason = 'page without total';
+      }
+      break;
+    }
     if (scanned >= total) break;
     if (items.length === 0) {
       // Stop requesting an empty offset, but do not claim that a partial match

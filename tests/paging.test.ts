@@ -357,3 +357,73 @@ describe('bundle parent candidates', () => {
     expect(resolverCalls).toBe(0);
   });
 });
+
+describe('related-item pages without a total', () => {
+  /** One wanted DLC on the first page; `page(offset)` shapes `dlcItems`. */
+  function withPages(page: (offset: number) => unknown) {
+    return (async (url: string | URL, init?: RequestInit) => {
+      if (String(url).includes('/apps/')) {
+        return new Response(null, {
+          status: 307,
+          headers: { location: '/US/en/titles/70010000095203' },
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as {
+        query: string;
+        variables: { offset?: number };
+      };
+      if (body.query.includes('NsuidMapIdentity')) {
+        return Response.json({
+          data: {
+            item: {
+              itemsV2: [
+                {
+                  __typename: 'DlcItem',
+                  labelPlatform: 'HAC',
+                  nsUid: 70050000000001,
+                  romRights: [{ titleId: WANTED_APPID }],
+                },
+              ],
+            },
+          },
+        });
+      }
+      return Response.json({
+        data: { item: { applicationItem: { dlcItems: page(body.variables.offset ?? 0) } } },
+      });
+    }) as unknown as typeof fetch;
+  }
+  const wanted = {
+    __typename: 'DlcItem',
+    labelPlatform: 'HAC',
+    nsUid: 70050000010000,
+    romRights: [{ titleId: WANTED_APPID }],
+  };
+  const map = (fetchImpl: typeof fetch) =>
+    new NsuidMapper({ fetch: fetchImpl }).mapNsuid('70050000000001', {
+      from: 'JP',
+      to: ['US'],
+      fetch: fetchImpl,
+    });
+
+  test('rows without a total are an incomplete scan, not a unique match', async () => {
+    const r = await map(withPages(() => ({ items: [wanted] })));
+    expect(r.targets[0]!.nsuid).toBeUndefined();
+    expect(r.targets[0]!.code).toBe('incomplete');
+    expect(r.targets[0]!.reason).toContain('page without total');
+  });
+
+  test('a later page without a total is incomplete as well', async () => {
+    const r = await map(
+      withPages((offset) => (offset === 0 ? { items: [wanted], offsetInfo: { total: 3 } } : null)),
+    );
+    expect(r.targets[0]!.nsuid).toBeUndefined();
+    expect(r.targets[0]!.code).toBe('incomplete');
+  });
+
+  test('a parent with neither rows nor a total is not an incomplete scan', async () => {
+    // Unchanged: the parent simply has no candidates in this store.
+    const r = await map(withPages(() => null));
+    expect(r.targets[0]!.code).toBe('no_candidates');
+  });
+});

@@ -1,3 +1,4 @@
+import { anySignal } from './abort.ts';
 import { NsuidMapError } from './errors.ts';
 import { normalizeRetries, retryDelay, waitForRetry } from './retry.ts';
 import { normalizeTimeoutMs } from './timeout.ts';
@@ -22,9 +23,7 @@ export async function requestWithRetry<T>({
   const deadline = performance.now() + timeoutMs;
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), timeoutMs);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, timeout.signal])
-    : timeout.signal;
+  const signal = options.signal ? anySignal([options.signal, timeout.signal]) : timeout.signal;
   const fetchImpl = options.fetch ?? globalThis.fetch;
 
   function checkCancellation(cause?: unknown): void {

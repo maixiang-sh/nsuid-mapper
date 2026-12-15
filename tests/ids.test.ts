@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   deriveBaseApplicationIdFromDlcAppId,
+  isAcceptedNsuid,
   isAppId,
   isCatalogId,
   itemKindFromNsuid,
@@ -132,5 +133,25 @@ describe('parseStorefrontPath', () => {
     );
     expect(p.pathKind).toBe('unknown');
     expect(p.nsuid).toBe('70010000088833');
+  });
+});
+
+describe('isAcceptedNsuid', () => {
+  // Savanna refuses these with INVALID_PARAM (2026-12-15); everything else is
+  // asked, even when no product exists.
+  test('refuses a first digit other than 7 and a kind digit of 0, 4 or 6', () => {
+    for (const id of ['70000000000001', '70040000000001', '70060000000001', '71000000000001']) {
+      expect(isAcceptedNsuid(id)).toBe(false);
+    }
+    for (const id of ['12345678901234', '69990000000001', '80010000000001', '7001']) {
+      expect(isAcceptedNsuid(id)).toBe(false);
+    }
+  });
+
+  test('accepts every other 14-digit id, kinds without a hint included', () => {
+    for (const id of ['70010000095202', '70080000001243', '71010000000001', '79999999999999']) {
+      expect(isAcceptedNsuid(id)).toBe(true);
+    }
+    expect(isAcceptedNsuid(' 70010000095202 ')).toBe(true);
   });
 });

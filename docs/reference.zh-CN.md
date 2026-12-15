@@ -66,17 +66,17 @@ const result = await mapper.mapNsuid(nsuid, { from, to, ...requestOptions });
 
 ## 其他方法
 
-| 方法                                         | 返回                                                       |
-| -------------------------------------------- | ---------------------------------------------------------- |
-| `resolveNsuidToAppId(nsuid, country)`        | Application ID，或 `null`（bundle、demo、consumable 没有） |
-| `resolveNsuidsToAppIds(nsuids, country)`     | NSUID 到 application ID 或 `null` 的 `Map`，只发一次请求   |
-| `resolveAppIdToNsuid(appId, country)`        | Redirector 返回的 NSUID，或 `null`                         |
-| `resolveAppId(appId, country, { acdIndex })` | 同上，另含重定向 URL 和路径类型                            |
-| `enumerateSkus(appId, country, { max })`     | Redirector 对该 application ID 返回的全部商品              |
-| `buildUrl(appId, country, acdIndex?)`        | Redirector URL，不发请求                                   |
+| 方法                                         | 返回                                                        |
+| -------------------------------------------- | ----------------------------------------------------------- |
+| `resolveNsuidToAppId(nsuid, country)`        | Application ID，或 `null`（bundle、demo、consumable 没有）  |
+| `resolveNsuidsToAppIds(nsuids, country)`     | NSUID 到 application ID 或 `null` 的 `Map`，每次请求 500 个 |
+| `resolveAppIdToNsuid(appId, country)`        | Redirector 返回的 NSUID，或 `null`                          |
+| `resolveAppId(appId, country, { acdIndex })` | 同上，另含重定向 URL 和路径类型                             |
+| `enumerateSkus(appId, country, { max })`     | Redirector 对该 application ID 返回的全部商品               |
+| `buildUrl(appId, country, acdIndex?)`        | Redirector URL，不发请求                                    |
 
 - 这些是查询，不是映射。DLC 返回的是其第一个 ROM right，redirector 每次只返回一个商品。需要区分版本时请用 `mapNsuid`。
-- `resolveNsuidsToAppIds` 要求所有 NSUID 来自同一个商店。本项目不限制批量大小，但 Savanna 的上限未知，建议每批约 100 个。
+- `resolveNsuidsToAppIds` 要求所有 NSUID 来自同一个商店。Savanna 一次最多接受 576 个，所以列表按每批 500 个依次发送。Savanna 直接拒绝的 NSUID（见 `isAcceptedNsuid`）不发送，结果为 `null`；放进请求会让同一批的其他 NSUID 一起失败。
 - `acdIndex` 用于在同一 application ID 的多个商品中选择，从 0 开始。它是序号，不对应 platform。`enumerateSkus` 依次尝试 0、1、2……直到商品重复；`max` 默认 16，最大 32。
 - 在客户端上设置 `defaultRegion` 后，可以省略 `country` 参数。
 
@@ -120,7 +120,7 @@ new NsuidMapper({
 
 网络错误、HTTP 429 和 HTTP 5xx 会以指数退避加随机抖动的方式重试。`Retry-After` 响应头指定最短等待时间；如果该等待超过剩余超时，立即抛出原始错误。其他错误不重试。
 
-无效输入（NSUID 或国家/地区代码格式错误、目标超过 8 个、`timeoutMs` 无效）会在发出请求前抛出 `TypeError`。
+无效输入（NSUID 或国家/地区代码格式错误、Savanna 不接受的 NSUID、目标超过 8 个、`timeoutMs` 无效）会在发出请求前抛出 `TypeError`。
 
 ## 错误
 
@@ -133,8 +133,9 @@ new NsuidMapper({
 | `url`          | 请求的 URL                                                              |
 | `retryable`    | 为 `true` 时，稍后重试可能成功                                          |
 | `retryAfterMs` | `Retry-After` 要求的等待时间，单位毫秒                                  |
+| `graphql`      | `kind` 为 `graphql` 时，错误的 `title`、`module`、`errorCode` 和 `path` |
 
-`abort` 表示调用被 `signal` 取消；`response` 表示响应无法解析。
+`abort` 表示调用被 `signal` 取消；`response` 表示响应无法解析或缺少预期的字段，缺少列表不会被当成"没找到"。`kind` 为 `graphql` 时只看标题不够：`INVALID_PARAM`（YATA 1802）既可能是查询写错，也可能是输入被拒；`errorCode` 能区分 `5203`（无权读取）和 `1806`（查询过大）。
 
 默认情况下，任一目标的请求失败都会使整个 `mapNsuid` 调用抛出错误。设置 `targetErrors: 'return'` 时，该目标的 `status` 为 `error`，并带有 `error` 对象（`kind`、`message`、`retryable`，已知时还有 `status` 和 `retryAfterMs`），其他目标保留各自的结果。读取源商品失败、输入无效和取消调用仍会抛出错误。
 
@@ -194,15 +195,16 @@ new NsuidMapper({
 
 ## 底层函数
 
-| 导出                                                 | 用途                                              |
-| ---------------------------------------------------- | ------------------------------------------------- |
-| `fetchIdentities`、`mapInto`                         | 只读取一次源商品，再逐个目标映射并分别处理失败    |
-| `execute`、`SHOP_ID`、`contextFor`                   | 发送自定义 Savanna 查询，例如映射后读取名称或价格 |
-| `isAppId`、`parseAppId`、`isCatalogId`、`parseNsuid` | 校验并规范化编号                                  |
-| `itemKindFromNsuid`                                  | 根据 NSUID 前缀判断商品类型                       |
-| `deriveBaseApplicationIdFromDlcAppId`                | DLC ID 所属 title 的 application ID               |
-| `buildAppIdUrl`                                      | 不创建客户端，直接生成 redirector URL             |
-| `MAX_REGIONS_PER_MAP`                                | 目标上限（8）                                     |
+| 导出                                                 | 用途                                                    |
+| ---------------------------------------------------- | ------------------------------------------------------- |
+| `fetchIdentities`、`mapInto`                         | 只读取一次源商品，再逐个目标映射并分别处理失败          |
+| `execute`、`SHOP_ID`、`contextFor`                   | 发送自定义 Savanna 查询，例如映射后读取名称或价格       |
+| `isAppId`、`parseAppId`、`isCatalogId`、`parseNsuid` | 校验并规范化编号                                        |
+| `isAcceptedNsuid`                                    | Savanna 是否接受该 NSUID：首位是 7，第 4 位不是 0、4、6 |
+| `itemKindFromNsuid`                                  | 根据 NSUID 前缀判断商品类型                             |
+| `deriveBaseApplicationIdFromDlcAppId`                | DLC ID 所属 title 的 application ID                     |
+| `buildAppIdUrl`                                      | 不创建客户端，直接生成 redirector URL                   |
+| `MAX_REGIONS_PER_MAP`                                | 目标上限（8）                                           |
 
 `fetchIdentities` 和 `mapInto` 不做客户端的输入校验，也不限制目标数量。
 

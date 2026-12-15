@@ -66,6 +66,20 @@ export function itemKindFromNsuid(nsuid: string): ItemKind {
   }
 }
 
+/**
+ * Whether Savanna accepts this nsuid as a parameter at all.
+ *
+ * It refuses, with INVALID_PARAM for the whole request, any nsuid whose first
+ * digit is not 7 or whose fourth (the product-kind digit) is 0, 4 or 6: no kind
+ * uses those (2026-12-15 scan of every two-digit prefix and every `70xx` and
+ * `7x0x`). Such an id cannot be a product, so asking about it only costs a
+ * request, and in a batch it fails every other id with it.
+ */
+export function isAcceptedNsuid(nsuid: string | number): boolean {
+  const s = String(nsuid).trim();
+  return isCatalogId(s) && s[0] === '7' && !'046'.includes(s[3]!);
+}
+
 export function parseNsuid(input: string | number): string {
   const s = String(input).trim();
   if (!isCatalogId(s)) {
