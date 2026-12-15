@@ -53,6 +53,7 @@ export type {
 export {
   deriveBaseApplicationIdFromDlcAppId,
   isAppId,
+  isAcceptedNsuid,
   isCatalogId,
   itemKindFromNsuid,
   parseAppId,

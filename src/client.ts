@@ -1,7 +1,7 @@
 import { NsuidMapError } from './errors.ts';
 import { contextFor, mapInto, type NsuidMapping, type RegionMapping } from './mapping.ts';
 import { mergeHeaders } from './headers.ts';
-import { normalizeRegion, parseNsuid } from './ids.ts';
+import { isAcceptedNsuid, normalizeRegion, parseNsuid } from './ids.ts';
 import type {
   AppIdResolveResult,
   EnumerateOptions,
@@ -9,7 +9,7 @@ import type {
   ResolveOptions,
 } from './types.ts';
 import { AppIdRedirector } from './upstreams/redirector.ts';
-import { fetchAppIds, fetchIdentities } from './upstreams/savanna.ts';
+import { APP_ID_BATCH_SIZE, fetchAppIds, fetchIdentities } from './upstreams/savanna.ts';
 
 export interface NsuidMapperOptions {
   /** Override host (default https://ec.nintendo.com). */
@@ -203,7 +203,7 @@ export class NsuidMapper {
    * would multiply two fan-out dimensions into a burst; capped this way the
    * concurrent country count stays bounded and obvious.
    * Use {@link NsuidMapper.resolveNsuidsToAppIds} when you only need ids — that
-   * one batches the input in a single request, subject to upstream capacity.
+   * one batches the input, {@link APP_ID_BATCH_SIZE} ids per request.
    *
    * @example
    * ```ts
@@ -228,6 +228,11 @@ export class NsuidMapper {
     if (targets.length === 0) throw new TypeError('mapNsuid needs at least one target region');
 
     const id = parseNsuid(nsuid);
+    if (!isAcceptedNsuid(id)) {
+      throw new TypeError(
+        `${id} is not an NSUID Savanna accepts: NSUIDs start with 7 and their fourth digit is never 0, 4 or 6`,
+      );
+    }
     const { country, language } = contextFor(from);
     const requestOptions = this.withClientTransport(options);
     const identity = (await fetchIdentities([id], country, language, requestOptions)).get(id)!;

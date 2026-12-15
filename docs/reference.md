@@ -89,7 +89,7 @@ execution errors.
 | Method                                       | Returns                                                              |
 | -------------------------------------------- | -------------------------------------------------------------------- |
 | `resolveNsuidToAppId(nsuid, country)`        | Application ID, or `null` (bundles, demos and consumables have none) |
-| `resolveNsuidsToAppIds(nsuids, country)`     | `Map` of NSUID to application ID or `null`, in one request           |
+| `resolveNsuidsToAppIds(nsuids, country)`     | `Map` of NSUID to application ID or `null`, 500 NSUIDs per request   |
 | `resolveAppIdToNsuid(appId, country)`        | NSUID from the redirector, or `null`                                 |
 | `resolveAppId(appId, country, { acdIndex })` | Same, with the redirect URL and path type                            |
 | `enumerateSkus(appId, country, { max })`     | All products the redirector returns for the application ID           |
@@ -98,8 +98,11 @@ execution errors.
 - These are lookups, not mappings. For a DLC the returned ID is its first ROM
   right, and the redirector returns one product per request. Use `mapNsuid` when
   the edition matters.
-- `resolveNsuidsToAppIds` requires all NSUIDs to be from one store. The library
-  sets no batch limit; Savanna's limit is unknown, so send about 100 per batch.
+- `resolveNsuidsToAppIds` requires all NSUIDs to be from one store. Savanna
+  rejects a request past 576 NSUIDs, so the list is sent 500 at a time, one
+  request after another. An NSUID Savanna refuses outright (see
+  `isAcceptedNsuid`) maps to `null` without being sent; in a request it would
+  fail every other NSUID with it.
 - `acdIndex` selects among the products of one application ID, starting at 0. It
   is a position, not a platform. `enumerateSkus` tries 0, 1, 2… until a product
   repeats; `max` defaults to 16, up to 32.
@@ -149,8 +152,9 @@ jitter. A `Retry-After` header sets the minimum wait; if that wait exceeds the
 remaining timeout, the original error is thrown immediately. Other errors are not
 retried.
 
-Invalid input (malformed NSUID or country/region code, more than 8 targets,
-invalid `timeoutMs`) throws `TypeError` before any request.
+Invalid input (malformed NSUID, an NSUID Savanna refuses, a malformed
+country/region code, more than 8 targets, invalid `timeoutMs`) throws
+`TypeError` before any request.
 
 ## Errors
 
@@ -163,9 +167,12 @@ A request that fails after its retries throws `NsuidMapError`:
 | `url`          | Requested URL                                                           |
 | `retryable`    | `true` if a later retry may succeed                                     |
 | `retryAfterMs` | Wait requested by `Retry-After`, in milliseconds                        |
+| `graphql`      | For `graphql`: `title`, `module`, `errorCode` and `path` of the error   |
 
 `abort` means the call was cancelled through `signal`; `response` means the reply
-could not be parsed.
+could not be parsed or lacked an expected field. A missing list is never read as
+"not found". For `graphql`, the title alone is ambiguous: `INVALID_PARAM` (YATA 1802) covers both a malformed query and a refused input, while `errorCode` tells
+apart `5203` (not permitted) and `1806` (query too large).
 
 By default, a failed request for any target makes the whole `mapNsuid` call
 throw. With `targetErrors: 'return'`, that target gets `status: 'error'` and an
@@ -236,15 +243,16 @@ Request every target you need.
 
 ## Low-level functions
 
-| Export                                               | Use                                                                     |
-| ---------------------------------------------------- | ----------------------------------------------------------------------- |
-| `fetchIdentities`, `mapInto`                         | Read the source once, then map and handle failures per target           |
-| `execute`, `SHOP_ID`, `contextFor`                   | Send custom Savanna queries, e.g. to read names or prices after mapping |
-| `isAppId`, `parseAppId`, `isCatalogId`, `parseNsuid` | Validate and normalize IDs                                              |
-| `itemKindFromNsuid`                                  | Product type from the NSUID prefix                                      |
-| `deriveBaseApplicationIdFromDlcAppId`                | Parent application ID of a DLC ID                                       |
-| `buildAppIdUrl`                                      | Redirector URL without a client                                         |
-| `MAX_REGIONS_PER_MAP`                                | Target limit (8)                                                        |
+| Export                                               | Use                                                                          |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `fetchIdentities`, `mapInto`                         | Read the source once, then map and handle failures per target                |
+| `execute`, `SHOP_ID`, `contextFor`                   | Send custom Savanna queries, e.g. to read names or prices after mapping      |
+| `isAppId`, `parseAppId`, `isCatalogId`, `parseNsuid` | Validate and normalize IDs                                                   |
+| `isAcceptedNsuid`                                    | Whether Savanna accepts the NSUID: starts with 7, fourth digit not 0, 4 or 6 |
+| `itemKindFromNsuid`                                  | Product type from the NSUID prefix                                           |
+| `deriveBaseApplicationIdFromDlcAppId`                | Parent application ID of a DLC ID                                            |
+| `buildAppIdUrl`                                      | Redirector URL without a client                                              |
+| `MAX_REGIONS_PER_MAP`                                | Target limit (8)                                                             |
 
 `fetchIdentities` and `mapInto` skip the client's input validation and target
 limit.

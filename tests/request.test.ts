@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { anySignal } from '../src/abort.ts';
 import { NsuidMapError } from '../src/errors.ts';
 import { requestWithRetry } from '../src/request.ts';
 
@@ -78,4 +79,19 @@ test('an unexpected response parser error is not retried as a network failure', 
   }).catch((e: unknown) => e);
   expect(result).toBe(bug);
   expect(calls).toBe(1);
+});
+
+test('without AbortSignal.any the signals are still combined', () => {
+  // Bun 1.1.0, which engines admits, has no AbortSignal.any (2026-12-15).
+  const a = new AbortController();
+  const b = new AbortController();
+  const combined = anySignal([a.signal, b.signal], null);
+  expect(combined.aborted).toBe(false);
+  b.abort('stop');
+  expect(combined.aborted).toBe(true);
+  expect(combined.reason).toBe('stop');
+
+  const already = new AbortController();
+  already.abort('early');
+  expect(anySignal([new AbortController().signal, already.signal], null).reason).toBe('early');
 });
